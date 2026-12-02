@@ -10,6 +10,8 @@ import csv
 import io
 import zipfile
 
+from app import ocr
+
 TEXT_EXT = {"txt", "csv", "md"}
 OFFICE_EXT = {"docx", "xlsx", "pptx"}
 IMAGE_EXT = {"png", "jpg", "jpeg"}
@@ -23,6 +25,7 @@ MAX_SHEET_ROWS = 400
 MAX_SHEET_COLS = 40
 MAX_UNZIPPED_BYTES = 60_000_000
 MAX_ZIP_ENTRIES = 2000
+MIN_PAGE_CHARS = 20  # a PDF page with less text than this is treated as a picture and sent to OCR
 
 
 class ReadError(Exception):
@@ -59,22 +62,68 @@ def _pdf(data: bytes) -> tuple[str, dict]:
             except Exception:  # noqa: BLE001
                 raise ReadError("The PDF is password-protected, so it cannot be read.") from None
         total = len(reader.pages)
-        parts = []
-        for i, page in enumerate(reader.pages[:MAX_PDF_PAGES], start=1):
-            txt = (page.extract_text() or "").strip()
-            parts.append(f"--- page {i} ---\n{txt}")
+        page_texts = [(page.extract_text() or "").strip() for page in reader.pages[:MAX_PDF_PAGES]]
     except ReadError:
         raise
     except Exception:  # noqa: BLE001
         raise ReadError("The PDF could not be opened (damaged or unusual format).") from None
-    text = "\n\n".join(parts)
-    meta = {"pages": total, "pages_read": min(total, MAX_PDF_PAGES)}
-    if len("".join(p.split("\n", 1)[-1] for p in parts).strip()) < 20:
-        meta["note"] = (
-            "Almost no text was found. This is probably a scanned or image-only PDF. "
-            "Ask the sender for a text version, or for the figures in the email body."
-        )
-    return text, meta
+
+    read_count = len(page_texts)
+    meta: dict = {"pages": total, "pages_read": read_count, "method": "text"}
+    ocr_pages: set[int] = set()
+    blank = [i for i, t in enumerate(page_texts, start=1) if len(t) < MIN_PAGE_CHARS]
+    unreliable = False
+
+    if blank and ocr.available():
+        targets = blank[: ocr.OCR_MAX_PAGES]
+        texts, confidence, skipped = ocr.ocr_pdf_pages(data, targets)
+        for page_no, t in texts.items():
+            if t.strip():
+                page_texts[page_no - 1] = t.strip()
+                ocr_pages.add(page_no)
+        not_done = sorted(set(blank[ocr.OCR_MAX_PAGES:]) | set(skipped))
+        if ocr_pages:
+            meta["method"] = "ocr" if len(ocr_pages) == read_count else "text+ocr"
+            meta["ocr_pages"] = sorted(ocr_pages)
+            meta["ocr_mean_confidence"] = round(confidence)
+            meta["note"] = (
+                "Text on the pages listed in ocr_pages was read by OCR from a scan, so it may contain recognition "
+                "mistakes, especially in digits, punctuation and tables. Check any important figure against the page "
+                "picture (call again with mode='visual')."
+            )
+        if not_done:
+            meta["ocr_pages_not_done"] = not_done[:50]
+        found = len("".join(page_texts).strip())
+        unreliable = found < 40 or (bool(ocr_pages) and confidence < ocr.OCR_MIN_CONFIDENCE)
+    elif blank:
+        unreliable = len("".join(page_texts).strip()) < 20
+        if unreliable:
+            meta["note"] = "Almost no text was found and OCR is not available on this server."
+
+    if unreliable:
+        meta["needs_visual"] = True
+
+    parts = [
+        f"--- page {i}{' (read by OCR)' if i in ocr_pages else ''} ---\n{t}" for i, t in enumerate(page_texts, start=1)
+    ]
+    return "\n\n".join(parts), meta
+
+
+def pdf_page_count(data: bytes) -> int:
+    """Number of pages in a PDF, with the same safety checks as reading it."""
+    from pypdf import PdfReader
+
+    if not data.startswith(b"%PDF"):
+        raise ReadError("The file is named .pdf but is not a real PDF.")
+    try:
+        r = PdfReader(io.BytesIO(data))
+        if r.is_encrypted and not r.decrypt(""):
+            raise ReadError("The PDF is password-protected, so it cannot be read.")
+        return len(r.pages)
+    except ReadError:
+        raise
+    except Exception:  # noqa: BLE001
+        raise ReadError("The PDF could not be opened (damaged or unusual format).") from None
 
 
 def _docx(data: bytes) -> tuple[str, dict]:
